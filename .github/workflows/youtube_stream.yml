@@ -1,0 +1,111 @@
+name: YouTube Playlist Stream to Telegram
+
+concurrency:
+  group: telegram-stream-live
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+    inputs:
+      playlist_url:
+        description: "YouTube Playlist URL or Video URL"
+        required: true
+        type: string
+        default: "https://www.youtube.com/watch?v=GHT2dpciTzg"
+      destination:
+        description: "Streaming destination"
+        required: true
+        type: choice
+        options:
+          - channel
+          - group
+          - school
+          - custom
+        default: channel
+      custom_rtmps_url:
+        description: "Custom RTMPS URL (if destination is custom)"
+        required: false
+        type: string
+        default: ""
+      quality:
+        description: "Video stream resolution"
+        required: true
+        type: choice
+        options:
+          - 720p
+          - 480p
+          - 1080p
+        default: 480p
+      max_videos:
+        description: "Maximum videos to queue from playlist"
+        required: false
+        type: string
+        default: "1"
+
+jobs:
+  stream_youtube:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python & Node.js
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node.js 22 (for YouTube JS challenge solver)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Dependencies (ffmpeg & standalone yt-dlp)
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp
+          sudo chmod +x /usr/local/bin/yt-dlp
+          yt-dlp --version
+          node --version
+          which node
+
+      - name: Select RTMPS destination
+        id: destination
+        shell: bash
+        env:
+          CHANNEL_URL: ${{ secrets.CSTREAM_RTMPS_URL }}
+          GROUP_URL: ${{ secrets.GSTREAM_RTMPS_URL || secrets.STREAM_RTMPS_URL }}
+          SCHOOL_URL: ${{ secrets.SCHOOL_RTMPS_URL }}
+          CUSTOM_URL: ${{ inputs.custom_rtmps_url }}
+          TARGET: ${{ inputs.destination }}
+        run: |
+          if [ "$TARGET" = "channel" ]; then
+            STREAM_URL="$CHANNEL_URL"
+          elif [ "$TARGET" = "group" ]; then
+            STREAM_URL="$GROUP_URL"
+          elif [ "$TARGET" = "school" ]; then
+            STREAM_URL="$SCHOOL_URL"
+          elif [ "$TARGET" = "custom" ]; then
+            STREAM_URL="$CUSTOM_URL"
+          else
+            STREAM_URL="$CHANNEL_URL"
+          fi
+          if [ -z "$STREAM_URL" ]; then
+            echo "::error::Missing RTMPS destination secret for target: $TARGET"
+            exit 1
+          fi
+          echo "stream_url=$STREAM_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Stream YouTube Playlist Video to Telegram
+        env:
+          TG_STREAM_URL: ${{ steps.destination.outputs.stream_url }}
+          PLAYLIST_URL: ${{ inputs.playlist_url }}
+          QUALITY: ${{ inputs.quality }}
+          MAX_VIDEOS: ${{ inputs.max_videos }}
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          YOUTUBE_OAUTH_TOKEN: ${{ secrets.YOUTUBE_OAUTH_TOKEN }}
+        shell: bash
+        run: |
+          chmod +x scripts/stream_youtube.sh
+          bash scripts/stream_youtube.sh "$PLAYLIST_URL" "$TG_STREAM_URL" "$MAX_VIDEOS" "$QUALITY"
