@@ -7,3 +7,6 @@ playlist.txt
 .DS_Store
 Thumbs.db
 *.log
+.aistudio
+__pycache__/
+*.pyc
