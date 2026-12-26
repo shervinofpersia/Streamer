@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Live SMS overlay for Telegram RTMP.
+"""Live four-country SMS overlay for Telegram RTMP.
 
-Scrapes the active public virtual number and recent inbox messages from
-onlinesim.io and renders a high-contrast 1280x720 broadcast overlay.
+Scrapes four active public virtual numbers and recent inbox messages from
+onlinesim.io and renders a crisp 4-column 1280x720 broadcast overlay with
+Tehran time in the header.
 """
 import argparse
 import datetime as dt
@@ -16,12 +17,29 @@ import time
 import urllib.request
 from pathlib import Path
 
+try:
+    from zoneinfo import ZoneInfo
+    TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+except Exception:
+    TEHRAN_TZ = dt.timezone(dt.timedelta(hours=3, minutes=30))
+
 from PIL import Image, ImageDraw, ImageFont
 
-PAGE_URL = "https://onlinesim.io/free_numbers/united-kingdom"
+DEFAULT_URLS = [
+    "https://onlinesim.io/free_numbers/united-kingdom",
+    "https://onlinesim.io/free_numbers/netherlands",
+    "https://onlinesim.io/free_numbers/spain",
+    "https://onlinesim.io/free_numbers/sweden",
+]
+BACKUP_URLS = [
+    "https://onlinesim.io/free_numbers/france",
+    "https://onlinesim.io/free_numbers/poland",
+]
+
 W, H = 1280, 720
+SLOTS = 4
 POLL_SECONDS = 60
-RETRY_SECONDS = 10
+RETRY_SECONDS = 15
 
 BG = (7, 11, 19)
 PANEL = (16, 24, 38)
@@ -53,13 +71,12 @@ def font(size, bold=False):
 
 F_TITLE = font(27, True)
 F_SUB = font(12, True)
-F_COUNTRY = font(16, True)
-F_BADGE = font(14, True)
-F_NUMBER = font(30, True)
-F_NUMBER_SUB = font(13, True)
-F_SENDER = font(17, True)
-F_BODY = font(15)
-F_SMALL = font(12)
+F_COUNTRY = font(13, True)
+F_BADGE = font(12, True)
+F_SENDER = font(14, True)
+F_BODY = font(12)
+F_SMALL = font(11)
+F_CLOCK = font(13, True)
 
 COUNTRY_MAP = {
     "united-kingdom": ("United Kingdom", "GB", r"\+44[\d\s\-]{9,16}"),
@@ -89,6 +106,10 @@ COUNTRY_MAP = {
 }
 
 
+def tehran_now_str():
+    return dt.datetime.now(TEHRAN_TZ).strftime("%H:%M:%S TEHRAN")
+
+
 def strip_html(value):
     text = re.sub(r"<[^>]+>", " ", str(value or ""))
     text = html_lib.unescape(text)
@@ -96,7 +117,6 @@ def strip_html(value):
 
 
 def normalize_number(value):
-    """Clean a phone number string: keep digits, +, spaces, dashes, parens."""
     if value is None:
         return ""
     text = str(value).strip()
@@ -116,11 +136,9 @@ def detect_country(url):
 
 
 def extract_active_number(raw, pattern):
-    """Prefer the active inbox number displayed right above the first SMS item."""
     first_sms_pos = raw.find('class="sms-item')
     header_slice = raw[:first_sms_pos] if first_sms_pos > 0 else raw
 
-    # Exact active-number span used by onlinesim.io Nuxt frontend
     ltr_spans = re.findall(
         r'unicode-bidi:isolate[^>]*>\s*(\+\d[\d\s\-]{7,17})\s*<',
         header_slice,
@@ -128,27 +146,23 @@ def extract_active_number(raw, pattern):
     if ltr_spans:
         num = normalize_number(ltr_spans[-1])
         if num:
-            return num, [normalize_number(n) for n in dict.fromkeys(ltr_spans)]
+            return num
 
-    # Fallback: last matching country phone number appearing before the first sms-item
     before_matches = [normalize_number(m) for m in re.findall(pattern, header_slice)]
     before_matches = [m for m in before_matches if len(re.sub(r"\D", "", m)) >= 9]
     if before_matches:
-        unique = list(dict.fromkeys(before_matches))
-        return before_matches[-1], unique
+        return before_matches[-1]
 
-    # Last resort: anywhere on the page matching the country pattern or generic +CC
     all_matches = [normalize_number(m) for m in re.findall(pattern, raw)]
     if not all_matches:
         all_matches = [normalize_number(m) for m in re.findall(r"\+\d{1,3}\s?\d[\d\s\-]{7,15}", raw)]
     all_matches = [m for m in all_matches if 9 <= len(re.sub(r"\D", "", m)) <= 15]
-    unique = list(dict.fromkeys(all_matches))
-    if unique:
-        return unique[0], unique
-    return "", []
+    if all_matches:
+        return all_matches[0]
+    return ""
 
 
-def scrape_page(url=PAGE_URL):
+def scrape_page(url):
     req = urllib.request.Request(
         url,
         headers={
@@ -164,7 +178,7 @@ def scrape_page(url=PAGE_URL):
         raw = response.read().decode("utf-8", "ignore")
 
     slug, country_name, country_code, pattern = detect_country(url)
-    active_number, all_numbers = extract_active_number(raw, pattern)
+    active_number = extract_active_number(raw, pattern)
 
     messages = []
     articles = re.findall(r'<article[^>]*class="[^"]*sms-item[^"]*"[^>]*>.*?</article>', raw, re.S)
@@ -199,22 +213,79 @@ def scrape_page(url=PAGE_URL):
         return None
 
     return {
-        "country_id": "web",
+        "country_id": slug,
         "country": country_name,
         "slug": slug,
         "code": country_code,
+        "url": url,
         "number": active_number,
-        "other_numbers": [n for n in all_numbers if n != active_number][:4],
         "messages": messages[:6],
         "last_time": dt.datetime.now(dt.timezone.utc),
     }
 
 
+def fetch_four_cards(primary_urls, previous_cards=None):
+    """Fetch 4 distinct country cards, falling back to backups or previous card."""
+    prev_by_url = {c.get("url"): c for c in (previous_cards or []) if c and c.get("url")}
+    pool = list(dict.fromkeys(list(primary_urls) + BACKUP_URLS))
+    cards = []
+    used_slugs = set()
+
+    # Try primary URLs first so column order stays consistent
+    for url in primary_urls[:SLOTS]:
+        slug, country_name, country_code, _ = detect_country(url)
+        try:
+            card = scrape_page(url)
+            if card:
+                cards.append(card)
+                used_slugs.add(card["slug"])
+                continue
+        except Exception as exc:
+            print(f"[SMS Overlay] Scrape failed for {slug}: {exc}", flush=True)
+
+        # Keep previous valid card for this country if available
+        if url in prev_by_url:
+            cards.append(prev_by_url[url])
+            used_slugs.add(slug)
+        else:
+            cards.append(None)
+
+    # Fill any empty slots from backups
+    for i in range(len(cards)):
+        if cards[i] is not None:
+            continue
+        for b_url in pool:
+            b_slug, _, _, _ = detect_country(b_url)
+            if b_slug in used_slugs:
+                continue
+            try:
+                card = scrape_page(b_url)
+                if card:
+                    cards[i] = card
+                    used_slugs.add(card["slug"])
+                    break
+            except Exception as exc:
+                print(f"[SMS Overlay] Backup scrape failed for {b_slug}: {exc}", flush=True)
+
+    while len(cards) < SLOTS:
+        cards.append(None)
+    return cards[:SLOTS]
+
+
 def clean_message(value):
     text = str(value or "").replace("\r", " ").replace("\n", " ")
-    text = re.sub(r"https?://\S+", "[link hidden]", text, flags=re.I)
-    text = re.sub(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "[email hidden]", text, flags=re.I)
-    return text[:220]
+    text = re.sub(r"https?://\S+", "[link]", text, flags=re.I)
+    text = re.sub(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "[email]", text, flags=re.I)
+    return text[:180]
+
+
+def short_ago(value):
+    s = str(value or "").strip().lower()
+    s = s.replace("seconds ago", "s ago").replace("second ago", "s ago")
+    s = s.replace("minutes ago", "m ago").replace("minute ago", "m ago")
+    s = s.replace("hours ago", "h ago").replace("hour ago", "h ago")
+    s = s.replace("days ago", "d ago").replace("day ago", "d ago")
+    return s[:14]
 
 
 def ellipsize(draw, text, fnt, max_width):
@@ -227,144 +298,175 @@ def ellipsize(draw, text, fnt, max_width):
     return (trimmed + "…") if trimmed else ""
 
 
+def fit_font(draw, text, max_width, start_size=19, min_size=13, bold=True):
+    for size in range(start_size, min_size - 1, -1):
+        fnt = font(size, bold)
+        bbox = draw.textbbox((0, 0), text, font=fnt)
+        if (bbox[2] - bbox[0]) <= max_width:
+            return fnt
+    return font(min_size, bold)
+
+
 def draw_country_badge(draw, x, y, code):
-    """Draw a crisp country code badge (avoids missing emoji glyphs in DejaVu)."""
-    w, h = 44, 30
+    w, h = 34, 22
     if code == "GB":
-        draw.rounded_rectangle((x, y, x + w, y + h), radius=6, fill=(1, 33, 105), outline=LINE, width=1)
-        # White diagonals and cross
-        draw.line((x + 2, y + 2, x + w - 2, y + h - 2), fill=(255, 255, 255), width=5)
-        draw.line((x + w - 2, y + 2, x + 2, y + h - 2), fill=(255, 255, 255), width=5)
-        draw.line((x + 2, y + 2, x + w - 2, y + h - 2), fill=(200, 16, 46), width=2)
-        draw.line((x + w - 2, y + 2, x + 2, y + h - 2), fill=(200, 16, 46), width=2)
-        draw.rectangle((x + 1, y + h // 2 - 4, x + w - 1, y + h // 2 + 4), fill=(255, 255, 255))
-        draw.rectangle((x + w // 2 - 4, y + 1, x + w // 2 + 4, y + h - 1), fill=(255, 255, 255))
-        draw.rectangle((x + 1, y + h // 2 - 2, x + w - 1, y + h // 2 + 2), fill=(200, 16, 46))
-        draw.rectangle((x + w // 2 - 2, y + 1, x + w // 2 + 2, y + h - 1), fill=(200, 16, 46))
-        draw.rounded_rectangle((x, y, x + w, y + h), radius=6, outline=(120, 145, 180), width=1)
+        draw.rectangle((x, y, x + w, y + h), fill=(1, 33, 105))
+        draw.line((x, y, x + w, y + h), fill=(255, 255, 255), width=4)
+        draw.line((x + w, y, x, y + h), fill=(255, 255, 255), width=4)
+        draw.line((x, y, x + w, y + h), fill=(200, 16, 46), width=2)
+        draw.line((x + w, y, x, y + h), fill=(200, 16, 46), width=2)
+        draw.rectangle((x, y + h // 2 - 3, x + w, y + h // 2 + 3), fill=(255, 255, 255))
+        draw.rectangle((x + w // 2 - 3, y, x + w // 2 + 3, y + h), fill=(255, 255, 255))
+        draw.rectangle((x, y + h // 2 - 1, x + w, y + h // 2 + 1), fill=(200, 16, 46))
+        draw.rectangle((x + w // 2 - 1, y, x + w // 2 + 1, y + h), fill=(200, 16, 46))
+    elif code == "NL":
+        draw.rectangle((x, y, x + w, y + 7), fill=(174, 28, 40))
+        draw.rectangle((x, y + 7, x + w, y + 15), fill=(255, 255, 255))
+        draw.rectangle((x, y + 15, x + w, y + h), fill=(33, 70, 139))
+    elif code == "ES":
+        draw.rectangle((x, y, x + w, y + 5), fill=(170, 21, 27))
+        draw.rectangle((x, y + 5, x + w, y + 17), fill=(241, 191, 0))
+        draw.rectangle((x, y + 17, x + w, y + h), fill=(170, 21, 27))
+    elif code == "SE":
+        draw.rectangle((x, y, x + w, y + h), fill=(0, 106, 167))
+        draw.rectangle((x + 10, y, x + 15, y + h), fill=(254, 204, 0))
+        draw.rectangle((x, y + 9, x + w, y + 13), fill=(254, 204, 0))
+    elif code == "FR":
+        draw.rectangle((x, y, x + 11, y + h), fill=(0, 35, 149))
+        draw.rectangle((x + 11, y, x + 23, y + h), fill=(255, 255, 255))
+        draw.rectangle((x + 23, y, x + w, y + h), fill=(237, 41, 57))
+    elif code == "PL":
+        draw.rectangle((x, y, x + w, y + h // 2), fill=(255, 255, 255))
+        draw.rectangle((x, y + h // 2, x + w, y + h), fill=(220, 20, 60))
+    elif code == "DE":
+        draw.rectangle((x, y, x + w, y + 7), fill=(20, 20, 20))
+        draw.rectangle((x, y + 7, x + w, y + 15), fill=(221, 0, 0))
+        draw.rectangle((x, y + 15, x + w, y + h), fill=(255, 206, 0))
     else:
-        draw.rounded_rectangle((x, y, x + w, y + h), radius=6, fill=(38, 54, 80), outline=GREEN, width=1)
+        draw.rectangle((x, y, x + w, y + h), fill=(38, 54, 80))
         bbox = draw.textbbox((0, 0), code[:2], font=F_BADGE)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
         draw.text((x + (w - tw) // 2 - bbox[0], y + (h - th) // 2 - bbox[1]), code[:2], font=F_BADGE, fill=WHITE)
+    draw.rectangle((x, y, x + w, y + h), outline=(110, 132, 165), width=1)
 
 
-def render(cards, updated, status_note=""):
+def render(cards, updated_tehran):
     image = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(image)
 
     # Top header bar
-    draw.rounded_rectangle((20, 18, W - 20, 82), radius=16, fill=PANEL, outline=LINE, width=2)
-    draw.rounded_rectangle((38, 31, 76, 69), radius=10, fill=ACCENT)
+    draw.rounded_rectangle((18, 16, W - 18, 80), radius=15, fill=PANEL, outline=LINE, width=2)
+    draw.rounded_rectangle((36, 29, 74, 67), radius=10, fill=ACCENT)
     logo_bbox = draw.textbbox((0, 0), "S", font=font(24, True))
     draw.text(
-        (38 + (38 - (logo_bbox[2] - logo_bbox[0])) // 2 - logo_bbox[0],
-         31 + (38 - (logo_bbox[3] - logo_bbox[1])) // 2 - logo_bbox[1]),
+        (36 + (38 - (logo_bbox[2] - logo_bbox[0])) // 2 - logo_bbox[0],
+         29 + (38 - (logo_bbox[3] - logo_bbox[1])) // 2 - logo_bbox[1]),
         "S",
         font=font(24, True),
         fill=WHITE,
     )
-    draw.text((92, 27), "SHΞN™ ZERO", font=F_TITLE, fill=WHITE)
-    draw.text((94, 58), "PUBLIC SMS MONITOR  /  LIVE FEED", font=F_SUB, fill=MUTED)
-    draw.ellipse((1040, 43, 1052, 55), fill=RED)
-    draw.text((1061, 41), "LIVE", font=F_SUB, fill=(255, 130, 145))
-    draw.text((1118, 42), updated, font=F_SMALL, fill=MUTED)
+    draw.text((90, 25), "SHΞN™ ZERO", font=F_TITLE, fill=WHITE)
+    draw.text((92, 56), "PUBLIC SMS MONITOR  /  4-COUNTRY LIVE FEED", font=F_SUB, fill=MUTED)
 
-    gap, left, top = 14, 20, 98
-    active = [card for card in cards if card]
-    slots = len(active) if active else 1
-    card_w = (W - 2 * left - (slots - 1) * gap) // slots
-    card_h = H - top - 42
+    # Right-aligned LIVE badge + Tehran clock
+    clock_bbox = draw.textbbox((0, 0), updated_tehran, font=F_CLOCK)
+    clock_w = clock_bbox[2] - clock_bbox[0]
+    clock_x = W - 38 - clock_w
+    draw.text((clock_x, 41), updated_tehran, font=F_CLOCK, fill=WHITE)
+    live_text_x = clock_x - 56
+    draw.ellipse((live_text_x - 16, 43, live_text_x - 6, 53), fill=RED)
+    draw.text((live_text_x, 41), "LIVE", font=F_SUB, fill=(255, 130, 145))
 
-    for index in range(slots):
+    gap, left, top = 12, 18, 96
+    card_w = (W - 2 * left - (SLOTS - 1) * gap) // SLOTS
+    card_h = H - top - 40
+
+    for index in range(SLOTS):
         x = left + index * (card_w + gap)
-        card = active[index] if index < len(active) else None
-        draw.rounded_rectangle((x, top, x + card_w, top + card_h), radius=15,
+        card = cards[index] if index < len(cards) else None
+        draw.rounded_rectangle((x, top, x + card_w, top + card_h), radius=14,
                                fill=PANEL, outline=LINE, width=2)
         if not card:
-            draw.text((x + 28, top + 40), "CONNECTING TO LIVE SMS FEED...", font=F_COUNTRY, fill=MUTED)
+            draw.text((x + 18, top + 28), "WAITING FOR DATA", font=F_COUNTRY, fill=MUTED)
             continue
 
-        # Card header panel (taller so number never clips)
-        header_h = 122
+        # Card header panel
+        header_h = 98
         draw.rounded_rectangle((x + 2, top + 2, x + card_w - 2, top + header_h),
-                               radius=13, fill=PANEL2)
-        draw_country_badge(draw, x + 20, top + 16, str(card.get("code") or "GL"))
-        draw.text((x + 76, top + 22), str(card["country"]).upper()[:24], font=F_COUNTRY, fill=MUTED)
+                               radius=12, fill=PANEL2)
+        draw_country_badge(draw, x + 14, top + 14, str(card.get("code") or "GL"))
+        country_label = ellipsize(draw, str(card["country"]).upper(), F_COUNTRY, card_w - 68)
+        draw.text((x + 56, top + 18), country_label, font=F_COUNTRY, fill=MUTED)
 
-        # High-contrast phone number box dynamically sized to real glyph bounds
-        number_text = str(card.get("number") or "Waiting for number...")[:26]
-        num_bbox = draw.textbbox((0, 0), number_text, font=F_NUMBER)
-        num_w = num_bbox[2] - num_bbox[0]
-        num_h = num_bbox[3] - num_bbox[1]
-        pad_x, pad_y = 18, 10
-        box_x1 = x + 20
-        box_y1 = top + 56
-        box_x2 = min(x + card_w - 20, box_x1 + num_w + pad_x * 2)
-        box_y2 = box_y1 + num_h + pad_y * 2
-        draw.rounded_rectangle(
-            (box_x1, box_y1, box_x2, box_y2),
-            radius=10,
-            fill=NUMBER_BG,
-            outline=GREEN,
-            width=2,
-        )
+        # High-contrast phone number pill auto-fitted to column width
+        number_text = str(card.get("number") or "N/A")
+        box_x1, box_x2 = x + 12, x + card_w - 12
+        box_y1, box_y2 = top + 46, top + 86
+        draw.rounded_rectangle((box_x1, box_y1, box_x2, box_y2), radius=8,
+                               fill=NUMBER_BG, outline=GREEN, width=2)
+        num_font = fit_font(draw, number_text, (box_x2 - box_x1) - 16, start_size=19, min_size=13, bold=True)
+        num_bbox = draw.textbbox((0, 0), number_text, font=num_font)
+        tw, th = num_bbox[2] - num_bbox[0], num_bbox[3] - num_bbox[1]
         draw.text(
-            (box_x1 + pad_x - num_bbox[0], box_y1 + pad_y - num_bbox[1]),
+            (box_x1 + ((box_x2 - box_x1) - tw) // 2 - num_bbox[0],
+             box_y1 + ((box_y2 - box_y1) - th) // 2 - num_bbox[1]),
             number_text,
-            font=F_NUMBER,
+            font=num_font,
             fill=GREEN,
         )
 
-        # Optional label to the right of the active number box
-        if box_x2 + 24 < x + card_w - 160 and card.get("code"):
-            draw.text(
-                (box_x2 + 22, box_y1 + (box_y2 - box_y1) // 2 - 8),
-                "ACTIVE PUBLIC NUMBER  •  LIVE",
-                font=F_NUMBER_SUB,
-                fill=AMBER,
-            )
+        draw.line((x + 12, top + header_h + 2, x + card_w - 12, top + header_h + 2), fill=LINE, width=1)
+        draw.text((x + 14, top + header_h + 14), "LATEST MESSAGES", font=F_SUB, fill=GREEN)
 
-        draw.line((x + 14, top + header_h + 2, x + card_w - 14, top + header_h + 2), fill=LINE, width=1)
-        draw.text((x + 20, top + header_h + 18), "LATEST INCOMING MESSAGES", font=F_SUB, fill=GREEN)
-
-        y = top + header_h + 48
+        y = top + header_h + 40
         messages = card.get("messages") or []
         if not messages:
-            draw.text((x + 20, y + 10), status_note or "Waiting for incoming SMS messages…", font=F_BODY, fill=MUTED)
+            draw.text((x + 14, y + 6), "No recent messages", font=F_BODY, fill=MUTED)
+            continue
+
         for message in messages[:6]:
-            if y + 50 > top + card_h - 18:
+            if y + 48 > top + card_h - 14:
                 break
-            sender = ellipsize(draw, str(message.get("sender") or message.get("from") or "SMS"), F_SENDER, card_w - 220)
-            ago = str(message.get("data_humans") or "")
-            body = clean_message(message.get("text") or "")
-            draw.text((x + 20, y), sender, font=F_SENDER, fill=WHITE)
+            ago = short_ago(message.get("data_humans") or "")
+            aw = draw.textbbox((0, 0), ago, font=F_SMALL)[2] if ago else 0
+            sender = ellipsize(
+                draw,
+                str(message.get("sender") or message.get("from") or "SMS"),
+                F_SENDER,
+                card_w - 36 - aw,
+            )
+            draw.text((x + 14, y), sender, font=F_SENDER, fill=WHITE)
             if ago:
-                aw = draw.textbbox((0, 0), ago[:22], font=F_SMALL)[2]
-                draw.text((x + card_w - 20 - aw, y + 3), ago[:22], font=F_SMALL, fill=MUTED)
-            y += 26
+                draw.text((x + card_w - 14 - aw, y + 2), ago, font=F_SMALL, fill=MUTED)
+            y += 21
+
+            body = clean_message(message.get("text") or "")
             words, line = body.split(), ""
+            lines_drawn = 0
             for word in words:
                 candidate = (line + " " + word).strip()
-                if draw.textbbox((0, 0), candidate, font=F_BODY)[2] > card_w - 44:
-                    draw.text((x + 20, y), line, font=F_BODY, fill=(185, 200, 222))
-                    y += 21
+                if draw.textbbox((0, 0), candidate, font=F_BODY)[2] > card_w - 28:
+                    draw.text((x + 14, y), ellipsize(draw, line, F_BODY, card_w - 28), font=F_BODY, fill=(185, 200, 222))
+                    y += 17
+                    lines_drawn += 1
                     line = word
+                    if lines_drawn >= 3 or y + 18 > top + card_h - 14:
+                        break
                 else:
                     line = candidate
-                if y > top + card_h - 46:
-                    break
-            if line and y <= top + card_h - 46:
-                draw.text((x + 20, y), line, font=F_BODY, fill=(185, 200, 222))
-                y += 22
-            y += 10
-            if y > top + card_h - 32:
+            if line and lines_drawn < 3 and y + 18 <= top + card_h - 14:
+                draw.text((x + 14, y), ellipsize(draw, line, F_BODY, card_w - 28), font=F_BODY, fill=(185, 200, 222))
+                y += 18
+            y += 8
+            if y + 10 > top + card_h - 14:
                 break
-            draw.line((x + 20, y, x + card_w - 20, y), fill=(35, 48, 67), width=1)
-            y += 12
+            draw.line((x + 14, y, x + card_w - 14, y), fill=(35, 48, 67), width=1)
+            y += 10
 
-    draw.text((22, H - 27), "SHΞN ZERO  •  LIVE SMS STREAM OVERLAY", font=F_SMALL, fill=(102, 119, 144))
-    draw.text((W - 210, H - 27), f"REFRESH {POLL_SECONDS}s", font=F_SMALL, fill=AMBER)
+    draw.text((20, H - 25), "SHΞN ZERO  •  4-COUNTRY SMS OVERLAY", font=F_SMALL, fill=(102, 119, 144))
+    right_note = f"REFRESH {POLL_SECONDS}s  •  IRST (UTC+3:30)"
+    rw = draw.textbbox((0, 0), right_note, font=F_SMALL)[2]
+    draw.text((W - 20 - rw, H - 25), right_note, font=F_SMALL, fill=AMBER)
     return image
 
 
@@ -376,39 +478,17 @@ def choose_audio(audio_dir):
     return random.choice(tracks) if tracks else None
 
 
-def run_stream(rtmp_url, audio_dir, duration, page_url=PAGE_URL):
-    cards = []
-    status_note = ""
-    try:
-        first = scrape_page(page_url)
-        if first:
-            cards = [first]
-            print(
-                f"[SMS Overlay] Initial number={first['number']} country={first['country']} "
-                f"messages={len(first['messages'])}",
-                flush=True,
-            )
-        else:
-            status_note = "Could not locate active phone number on source page; retrying…"
-            print(f"[SMS Overlay] {status_note}", flush=True)
-    except Exception as exc:
-        status_note = f"Source unreachable ({type(exc).__name__}); retrying…"
-        print(f"[SMS Overlay] Page scrape failed: {exc}", flush=True)
-
-    if not cards:
-        _, country_name, country_code, _ = detect_country(page_url)
-        cards = [{
-            "country_id": None,
-            "country": country_name,
-            "slug": "",
-            "code": country_code,
-            "number": "Connecting...",
-            "messages": [],
-            "last_time": dt.datetime.min,
-        }]
+def run_stream(rtmp_url, audio_dir, duration, urls):
+    cards = fetch_four_cards(urls)
+    ok_count = sum(1 for c in cards if c)
+    print(
+        f"[SMS Overlay] Initial fetch: {ok_count}/{SLOTS} cards active: "
+        + ", ".join(f"{c['code']}={c['number']}" if c else "EMPTY" for c in cards),
+        flush=True,
+    )
 
     track = choose_audio(audio_dir)
-    print(f"[SMS Overlay] Starting stream; cards={len(cards)}; audio={'on' if track else 'off'}.", flush=True)
+    print(f"[SMS Overlay] Starting stream; audio={'on' if track else 'off'}.", flush=True)
 
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", "1", "-i", "pipe:0"]
@@ -425,30 +505,28 @@ def run_stream(rtmp_url, audio_dir, duration, page_url=PAGE_URL):
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     start = time.monotonic()
-    next_refresh = time.monotonic() + (POLL_SECONDS if cards[0].get("country_id") else RETRY_SECONDS)
-    last_image = render(cards, dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"), status_note)
+    next_refresh = start + (POLL_SECONDS if ok_count == SLOTS else RETRY_SECONDS)
+    last_image = render(cards, tehran_now_str())
+    last_clock_sec = ""
     try:
         while time.monotonic() - start < duration:
             now = time.monotonic()
+            clock_str = tehran_now_str()
             if now >= next_refresh:
-                try:
-                    fresh = scrape_page(page_url)
-                    if fresh:
-                        cards = [fresh]
-                        status_note = ""
-                        print(
-                            f"[SMS Overlay] Refreshed number={fresh['number']} messages={len(fresh['messages'])}",
-                            flush=True,
-                        )
-                        next_refresh = now + POLL_SECONDS
-                    else:
-                        status_note = "Waiting for active number; retrying…"
-                        print("[SMS Overlay] Refresh returned no number; keeping previous card.", flush=True)
-                        next_refresh = now + RETRY_SECONDS
-                except Exception as exc:
-                    print(f"[SMS Overlay] Refresh failed: {exc}", flush=True)
-                    next_refresh = now + RETRY_SECONDS
-                last_image = render(cards, dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"), status_note)
+                cards = fetch_four_cards(urls, previous_cards=cards)
+                ok_count = sum(1 for c in cards if c)
+                print(
+                    f"[SMS Overlay] Refreshed {ok_count}/{SLOTS}: "
+                    + ", ".join(f"{c['code']}={c['number']}" if c else "EMPTY" for c in cards),
+                    flush=True,
+                )
+                last_image = render(cards, clock_str)
+                last_clock_sec = clock_str
+                next_refresh = now + (POLL_SECONDS if ok_count > 0 else RETRY_SECONDS)
+            elif clock_str != last_clock_sec:
+                # Keep Tehran clock ticking live every second
+                last_image = render(cards, clock_str)
+                last_clock_sec = clock_str
             try:
                 proc.stdin.write(last_image.tobytes())
                 proc.stdin.flush()
@@ -468,27 +546,45 @@ def run_stream(rtmp_url, audio_dir, duration, page_url=PAGE_URL):
             proc.wait(timeout=10)
 
 
+def parse_urls(raw_urls):
+    if not raw_urls:
+        return list(DEFAULT_URLS)
+    parsed = [u.strip() for u in str(raw_urls).split(",") if u.strip().startswith("http")]
+    if not parsed:
+        return list(DEFAULT_URLS)
+    # Pad up to 4 with default countries if fewer were provided
+    for d in DEFAULT_URLS:
+        if len(parsed) >= SLOTS:
+            break
+        if d not in parsed:
+            parsed.append(d)
+    return parsed[:SLOTS]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rtmp-url", default="")
     parser.add_argument("--audio-dir", default="music")
     parser.add_argument("--duration-seconds", type=int, default=14400)
-    parser.add_argument("--url", default=PAGE_URL, help="Web page to scrape for numbers and SMS list")
+    parser.add_argument("--url", default="", help="Comma-separated onlinesim.io country URLs (up to 4)")
     parser.add_argument("--render-test", default="", help="Write a single rendered PNG preview and exit")
     args = parser.parse_args()
 
+    urls = parse_urls(args.url)
     if args.render_test:
-        card = scrape_page(args.url)
-        if not card:
-            raise SystemExit("Failed to scrape active phone number for render test")
-        img = render([card], dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"))
+        cards = fetch_four_cards(urls)
+        ok_count = sum(1 for c in cards if c)
+        if ok_count == 0:
+            raise SystemExit("Failed to scrape any active phone number for render test")
+        img = render(cards, tehran_now_str())
         img.save(args.render_test)
-        print(f"PREVIEW_OK number={card['number']} country={card['country']} messages={len(card['messages'])} saved={args.render_test}")
+        summary = ", ".join(f"{c['code']}={c['number']}" if c else "EMPTY" for c in cards)
+        print(f"PREVIEW_OK ({ok_count}/4): {summary} saved={args.render_test}")
         return
 
     if not args.rtmp_url.startswith(("rtmp://", "rtmps://")):
         raise SystemExit("RTMPS destination URL is invalid")
-    run_stream(args.rtmp_url, args.audio_dir, args.duration_seconds, args.url)
+    run_stream(args.rtmp_url, args.audio_dir, args.duration_seconds, urls)
 
 
 if __name__ == "__main__":

@@ -17,10 +17,10 @@ on:
           - school
         default: channel
       source_url:
-        description: "onlinesim.io free numbers page URL"
+        description: "Comma-separated onlinesim.io country URLs (4 columns)"
         required: false
         type: string
-        default: "https://onlinesim.io/free_numbers/united-kingdom"
+        default: "https://onlinesim.io/free_numbers/united-kingdom,https://onlinesim.io/free_numbers/netherlands,https://onlinesim.io/free_numbers/spain,https://onlinesim.io/free_numbers/sweden"
 
 permissions:
   contents: read
@@ -81,7 +81,7 @@ jobs:
           set -euo pipefail
           python3 -m py_compile scripts/live_sms_overlay.py
           python3 -u scripts/live_sms_overlay.py \
-            --url "${SOURCE_URL:-https://onlinesim.io/free_numbers/united-kingdom}" \
+            --url "${SOURCE_URL:-https://onlinesim.io/free_numbers/united-kingdom,https://onlinesim.io/free_numbers/netherlands,https://onlinesim.io/free_numbers/spain,https://onlinesim.io/free_numbers/sweden}" \
             --render-test /tmp/sms-preview.png || echo "::warning::Initial preview scrape failed; live loop will keep retrying."
 
       - name: Upload preview frame
@@ -104,7 +104,7 @@ jobs:
             --rtmp-url "$STREAM_URL" \
             --audio-dir music \
             --duration-seconds 14400 \
-            --url "${SOURCE_URL:-https://onlinesim.io/free_numbers/united-kingdom}"
+            --url "${SOURCE_URL:-https://onlinesim.io/free_numbers/united-kingdom,https://onlinesim.io/free_numbers/netherlands,https://onlinesim.io/free_numbers/spain,https://onlinesim.io/free_numbers/sweden}"
 
       - name: Rest for thirty minutes
         if: success()
@@ -129,5 +129,5 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/$REPOSITORY/actions/workflows/stream-sms-live.yml/dispatches" \
-            -d "{\"ref\":\"$REF_NAME\",\"inputs\":{\"destination\":\"$DESTINATION\",\"source_url\":\"${SOURCE_URL:-https://onlinesim.io/free_numbers/united-kingdom}\"}}"
+            -d "{\"ref\":\"$REF_NAME\",\"inputs\":{\"destination\":\"$DESTINATION\",\"source_url\":\"${SOURCE_URL:-https://onlinesim.io/free_numbers/united-kingdom,https://onlinesim.io/free_numbers/netherlands,https://onlinesim.io/free_numbers/spain,https://onlinesim.io/free_numbers/sweden}\"}}"
           echo "Next four-hour cycle queued."
