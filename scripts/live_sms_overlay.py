@@ -333,6 +333,8 @@ def render(cards, updated, status_note=""):
         if not messages:
             draw.text((x + 20, y + 10), status_note or "Waiting for incoming SMS messages…", font=F_BODY, fill=MUTED)
         for message in messages[:6]:
+            if y + 50 > top + card_h - 18:
+                break
             sender = ellipsize(draw, str(message.get("sender") or message.get("from") or "SMS"), F_SENDER, card_w - 220)
             ago = str(message.get("data_humans") or "")
             body = clean_message(message.get("text") or "")
