@@ -43,13 +43,18 @@ stream_once() {
         -map 0:v -map 1:a -vf "$VF" -shortest "${COMMON_OUT[@]}"
     fi
   elif [ "$SOURCE_TYPE" = "iptv" ] || printf '%s' "$SOURCE_URL" | grep -qi '\.m3u8'; then
-    # Live IPTV/HLS: source is already realtime (no -re). HLS timestamps can
-    # start at a huge offset, which stalls RTMP pacing, so restamp by wallclock.
+    # Live IPTV/HLS: start 3 segments (~15s) behind the live edge as a jitter
+    # buffer and read at exactly realtime rate, so network hiccups do not
+    # starve the RTMP output. Timestamps are rebuilt from frame/sample counts
+    # because HLS timestamps can start at a huge offset and stall pacing.
     ffmpeg -hide_banner -loglevel warning \
       -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 \
-      -fflags +genpts -use_wallclock_as_timestamps 1 \
+      -readrate 1.0 -live_start_index -3 \
       -i "$SOURCE_URL" \
-      -map 0:v:0 -map 0:a:0? -vf "$VF" "${COMMON_OUT[@]}"
+      -map 0:v:0 -map 0:a:0? \
+      -vf "$VF,setpts=N/(${FPS}*TB)" \
+      -af "aresample=44100,asetpts=N/SR/TB" \
+      -max_muxing_queue_size 4096 "${COMMON_OUT[@]}"
   else
     # Direct video file: pace at native rate, reconnect on network drops.
     ffmpeg -hide_banner -loglevel warning \
