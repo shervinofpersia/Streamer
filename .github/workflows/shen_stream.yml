@@ -9,6 +9,10 @@ concurrency:
   group: telegram-stream-${{ inputs.destination }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  actions: write
+
 on:
   workflow_dispatch:
     inputs:
@@ -58,7 +62,7 @@ on:
         description: "Maximum videos to queue from a YouTube playlist"
         required: false
         type: string
-        default: "20"
+        default: "500"
       loop:
         description: "Restart automatically when the source ends/drops"
         required: false
@@ -175,7 +179,32 @@ jobs:
           YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           YOUTUBE_OAUTH_TOKEN: ${{ secrets.YOUTUBE_OAUTH_TOKEN }}
+          STREAM_MINUTES: "330"
         shell: bash
         run: |
           chmod +x scripts/stream_youtube.sh
           bash scripts/stream_youtube.sh "$PLAYLIST_URL" "$TG_STREAM_URL" "$MAX_VIDEOS" "$QUALITY"
+
+      - name: Queue next YouTube cycle (nonstop)
+        if: ${{ !cancelled() && inputs.source_type == 'youtube' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          SOURCE_URL: ${{ inputs.source_url }}
+          DESTINATION: ${{ inputs.destination }}
+          QUALITY: ${{ inputs.quality }}
+          MAX_VIDEOS: ${{ inputs.max_videos }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -n --arg ref "$REF_NAME" --arg src "$SOURCE_URL" --arg dst "$DESTINATION" \
+            --arg q "$QUALITY" --arg max "$MAX_VIDEOS" \
+            '{ref:$ref,inputs:{source_type:"youtube",source_url:$src,destination:$dst,quality:$q,max_videos:$max,loop:"true"}}' > /tmp/dispatch.json
+          curl --fail-with-body --silent --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPOSITORY/actions/workflows/shen_stream.yml/dispatches" \
+            -d @/tmp/dispatch.json
+          echo "Next YouTube playlist cycle queued."
