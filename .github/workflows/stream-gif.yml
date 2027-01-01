@@ -1,10 +1,9 @@
 name: Stream GIF to Telegram Group
 
 on:
+  # Retired 2027-01-01: group stream is now the ferovaal YouTube playlist
+  # (shen_stream.yml youtube/group). Manual dispatch only, no schedule.
   workflow_dispatch:
-  schedule:
-    # Start a new five-hour stream every six hours (approximately one hour offline).
-    - cron: "0 */6 * * *"
 
 concurrency:
   group: telegram-gif-group-stream
