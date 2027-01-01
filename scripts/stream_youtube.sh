@@ -21,7 +21,7 @@ case "$QUALITY" in
   1080p) SCALE="1920:1080"; MAX_H=1080; VBITRATE=2200k; FPS=25 ;;
   *)     SCALE="1280:720";  MAX_H=720;  VBITRATE=1500k; FPS=25 ;;
 esac
-FORMAT="bv*[height<=${MAX_H}]+ba/b[height<=${MAX_H}]/bv*+ba/best"
+FORMAT="bestvideo[height<=${MAX_H}]+bestaudio/best[height<=${MAX_H}]/best"
 NODE_BIN="$(command -v node || echo node)"
 
 echo "SHEN YouTube streamer: source=$PLAYLIST_URL quality=$QUALITY max=$MAX_VIDEOS window=${STREAM_MINUTES}m"
@@ -34,41 +34,21 @@ if [ -n "${YOUTUBE_COOKIES:-}" ]; then
     (printf '%s' "$YOUTUBE_COOKIES" | base64 -d 2>/dev/null || printf '%s\n' "$YOUTUBE_COOKIES") | tr -d '\r' > /tmp/youtube_cookies.txt
   fi
   [ -s /tmp/youtube_cookies.txt ] && COOKIE_ARGS=(--cookies /tmp/youtube_cookies.txt)
+  cp /tmp/youtube_cookies.txt /tmp/youtube_cookies.pristine.txt 2>/dev/null || true
   echo "Cookies configured ($(wc -l < /tmp/youtube_cookies.txt) lines)."
 fi
 
-cleanup() { pkill -TERM -x ffmpeg 2>/dev/null || true; rm -f /tmp/youtube_cookies.txt; exit 0; }
+cleanup() { pkill -TERM -x ffmpeg 2>/dev/null || true; rm -f /tmp/youtube_cookies.txt /tmp/youtube_cookies.pristine.txt; exit 0; }
+# Fresh cookie copy per item: yt-dlp may rewrite/rotate the file in place.
+refresh_cookies() { [ -s /tmp/youtube_cookies.pristine.txt ] && cp /tmp/youtube_cookies.pristine.txt /tmp/youtube_cookies.txt; }
 trap cleanup INT TERM
-
-# Resolve direct stream URLs for one video; prints 1 or 2 lines (video[, audio]).
-POT_ARGS=()
-if curl -s -m 3 http://127.0.0.1:4416/ping >/dev/null 2>&1; then
-  POT_ARGS=(--extractor-args "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416")
-  echo "PO-token provider detected."
-fi
-BOTCHECK=0
-resolve_urls() {
-  local vid="$1" out client
-  for client in "default" "android_vr" "mweb,tv,web_safari"; do
-    CLIENT_ARGS=()
-    [ "$client" != "default" ] && CLIENT_ARGS=(--extractor-args "youtube:player-client=${client}")
-    out=$(yt-dlp "${COOKIE_ARGS[@]}" "${CLIENT_ARGS[@]}" "${POT_ARGS[@]}" \
-      --js-runtimes "node:${NODE_BIN}" --remote-components ejs:github \
-      --socket-timeout 35 --no-playlist --no-warnings \
-      -f "$FORMAT" -g "https://www.youtube.com/watch?v=${vid}" 2>/tmp/ytdlp.err) && [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
-    echo "  resolve failed (clients=$client): $(tail -1 /tmp/ytdlp.err 2>/dev/null)" >&2
-    grep -qi "Sign in to confirm" /tmp/ytdlp.err 2>/dev/null && BOTCHECK=1
-    sleep 3
-  done
-  return 1
-}
 
 fetch_ids() {
   local attempt
   for attempt in 1 2 3; do
     yt-dlp "${COOKIE_ARGS[@]}" \
       --js-runtimes "node:${NODE_BIN}" \
-      --flat-playlist --no-warnings --print id "$PLAYLIST_URL" 2>/tmp/ytdlp.err | head -n "$MAX_VIDEOS"
+      --flat-playlist --print id "$PLAYLIST_URL" 2>/tmp/ytdlp.err | head -n "$MAX_VIDEOS"
     [ "${PIPESTATUS[0]}" -eq 0 ] && return 0
     echo "Playlist fetch attempt $attempt failed: $(tail -1 /tmp/ytdlp.err)" >&2
     sleep 10
@@ -83,17 +63,26 @@ stream_item() {
   rm -f /tmp/shen_item.*
   # Download first with yt-dlp (sends cookies/headers googlevideo requires);
   # direct ffmpeg on googlevideo URLs gets HTTP 403.
-  for client in "default" "android_vr" "mweb,tv,web_safari"; do
-    CLIENT_ARGS=()
-    [ "$client" != "default" ] && CLIENT_ARGS=(--extractor-args "youtube:player-client=${client}")
-    if yt-dlp "${COOKIE_ARGS[@]}" "${CLIENT_ARGS[@]}" "${POT_ARGS[@]}" \
-        --js-runtimes "node:${NODE_BIN}" --remote-components ejs:github \
-        --socket-timeout 35 --no-playlist --no-warnings --no-progress \
+  sleep 2
+  for attempt in 1 2 3; do
+    EXTRA_ARGS=()
+    # With cookies: never lock player_client, let yt-dlp choose.
+    # Attempt 2 adds EJS remote components; attempt 3 (no cookies only)
+    # tries alternate clients as a last resort.
+    [ "$attempt" -eq 2 ] && EXTRA_ARGS=(--remote-components ejs:github)
+    if [ "$attempt" -eq 3 ]; then
+      [ "${#COOKIE_ARGS[@]}" -gt 0 ] && break
+      EXTRA_ARGS=(--remote-components ejs:github --extractor-args "youtube:player-client=android_vr,mweb,tv,web_safari")
+    fi
+    refresh_cookies
+    if yt-dlp "${COOKIE_ARGS[@]}" "${EXTRA_ARGS[@]}" "${POT_ARGS[@]}" \
+        --js-runtimes "node:${NODE_BIN}" \
+        --sleep-requests 1 --socket-timeout 35 --no-playlist --no-progress \
         -f "$FORMAT" --merge-output-format mp4 \
         -o "/tmp/shen_item.%(ext)s" "https://www.youtube.com/watch?v=${vid}" 2>/tmp/ytdlp.err; then
       ok=1; break
     fi
-    echo "  download failed (clients=$client): $(tail -1 /tmp/ytdlp.err 2>/dev/null)" >&2
+    echo "  download failed (attempt=$attempt): $(tail -1 /tmp/ytdlp.err 2>/dev/null)" >&2
     grep -qi "Sign in to confirm" /tmp/ytdlp.err 2>/dev/null && BOTCHECK=1
     sleep 3
   done
