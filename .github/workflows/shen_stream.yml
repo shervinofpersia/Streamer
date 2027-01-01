@@ -1,11 +1,12 @@
 name: SHΞN Stream (IPTV / Media / Music / YouTube)
+run-name: "SHEN Stream ${{ inputs.destination }} ${{ inputs.source_type }}"
 
 # Unified streamer driven by @Shenzirobot stream wizard.
 # Destinations use repo secrets: CSTREAM_RTMPS_URL (channel),
 # GSTREAM_RTMPS_URL (group), SCHOOL_RTMPS_URL (school), or a custom RTMPS URL.
 
 concurrency:
-  group: telegram-stream-live
+  group: telegram-stream-${{ inputs.destination }}
   cancel-in-progress: true
 
 on:
@@ -48,6 +49,7 @@ on:
         required: true
         type: choice
         options:
+          - 360p
           - 480p
           - 720p
           - 1080p
@@ -65,6 +67,16 @@ on:
           - "true"
           - "false"
         default: "true"
+      cycle_on_minutes:
+        description: "Stream minutes per cycle before a rest (0 = continuous)"
+        required: false
+        type: string
+        default: "0"
+      cycle_off_minutes:
+        description: "Rest minutes between cycles"
+        required: false
+        type: string
+        default: "30"
 
 jobs:
   stream:
@@ -132,6 +144,8 @@ jobs:
           SOURCE_URL: ${{ inputs.source_url }}
           QUALITY: ${{ inputs.quality }}
           LOOP: ${{ inputs.loop }}
+          CYCLE_ON_MINUTES: ${{ inputs.cycle_on_minutes }}
+          CYCLE_OFF_MINUTES: ${{ inputs.cycle_off_minutes }}
         shell: bash
         run: |
           chmod +x scripts/shen_stream.sh
