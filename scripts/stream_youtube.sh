@@ -41,16 +41,23 @@ cleanup() { pkill -TERM -x ffmpeg 2>/dev/null || true; rm -f /tmp/youtube_cookie
 trap cleanup INT TERM
 
 # Resolve direct stream URLs for one video; prints 1 or 2 lines (video[, audio]).
+POT_ARGS=()
+if curl -s -m 3 http://127.0.0.1:4416/ping >/dev/null 2>&1; then
+  POT_ARGS=(--extractor-args "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416")
+  echo "PO-token provider detected."
+fi
+BOTCHECK=0
 resolve_urls() {
   local vid="$1" out client
   for client in "default" "android_vr" "mweb,tv,web_safari"; do
     CLIENT_ARGS=()
     [ "$client" != "default" ] && CLIENT_ARGS=(--extractor-args "youtube:player-client=${client}")
-    out=$(yt-dlp "${COOKIE_ARGS[@]}" "${CLIENT_ARGS[@]}" \
+    out=$(yt-dlp "${COOKIE_ARGS[@]}" "${CLIENT_ARGS[@]}" "${POT_ARGS[@]}" \
       --js-runtimes "node:${NODE_BIN}" --remote-components ejs:github \
       --socket-timeout 35 --no-playlist --no-warnings \
       -f "$FORMAT" -g "https://www.youtube.com/watch?v=${vid}" 2>/tmp/ytdlp.err) && [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
     echo "  resolve failed (clients=$client): $(tail -1 /tmp/ytdlp.err 2>/dev/null)" >&2
+    grep -qi "Sign in to confirm" /tmp/ytdlp.err 2>/dev/null && BOTCHECK=1
     sleep 3
   done
   return 1
@@ -78,7 +85,7 @@ stream_item() {
   [ "$remaining" -le 20 ] && return 2
   echo "Streaming $vid (window left ${remaining}s)..."
   if [ -n "$aurl" ]; then
-    timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel warning \
+    timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel info -stats_period 30 \
       -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$vurl" \
       -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$aurl" \
       -map 0:v:0 -map 1:a:0 \
@@ -87,7 +94,7 @@ stream_item() {
       -c:a aac -b:a 96k -ar 44100 -ac 2 -max_muxing_queue_size 4096 \
       -f flv "$TG_STREAM_URL"
   else
-    timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel warning \
+    timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel info -stats_period 30 \
       -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$vurl" \
       -map 0:v:0 -map 0:a:0? \
       -vf "scale=${SCALE}:force_original_aspect_ratio=decrease,pad=${SCALE}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS},format=yuv420p" \
@@ -120,6 +127,10 @@ while true; do
       STREAMED=$((STREAMED + 1))
     else
       echo "Item $vid failed/skipped (code $code); advancing..."
+      if [ "$BOTCHECK" -eq 1 ] && [ "$STREAMED" -eq 0 ] && [ "$idx" -ge 4 ]; then
+        echo "::error::YouTube bot-check (Sign in to confirm) blocks this runner IP and no YOUTUBE_COOKIES secret is configured. Add Netscape cookies as Actions secret YOUTUBE_COOKIES. Aborting instead of cycling silently."
+        exit 1
+      fi
       sleep 2
     fi
   done
