@@ -3,27 +3,33 @@ on: workflow_dispatch
 jobs:
   diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/setup-node@v4
         with: {node-version: '22'}
-      - name: Install
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
-          sudo curl -sL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp
-          sudo chmod +x /usr/local/bin/yt-dlp; yt-dlp --version; ffmpeg -version|head -1
-      - name: Flat playlist
-        run: |
-          timeout 120 yt-dlp --js-runtimes "node:$(command -v node)" --flat-playlist --no-warnings --print id "https://youtube.com/playlist?list=PLeyf8tMF8-Ac" > /tmp/ids.txt 2>/tmp/e.txt; echo "exit=$? count=$(wc -l </tmp/ids.txt)"; head -3 /tmp/ids.txt; tail -3 /tmp/e.txt
-      - name: Resolve clients
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - name: Install yt-dlp + POT provider
         run: |
           set +e
-          for c in default android_vr android ios mweb tv web_safari web_embedded; do
+          pip install -q -U yt-dlp bgutil-ytdlp-pot-provider
+          yt-dlp --version; pip show bgutil-ytdlp-pot-provider | head -3
+          git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider /tmp/pot
+          cd /tmp/pot/server && npm ci --silent && npx tsc && (node build/main.js > /tmp/pot.log 2>&1 &) && sleep 5 && curl -s http://127.0.0.1:4416/ping; echo; tail -5 /tmp/pot.log
+      - name: Resolve with POT
+        run: |
+          set +e
+          for c in default mweb web_safari tv android_vr; do
             echo "=== client=$c"
             CA=""; [ "$c" != default ] && CA="--extractor-args youtube:player-client=$c"
-            timeout 90 yt-dlp $CA --js-runtimes "node:$(command -v node)" --remote-components ejs:github --socket-timeout 35 --no-playlist --no-warnings -f "bv*[height<=360]+ba/b[height<=360]/bv*+ba/best" -g "https://www.youtube.com/watch?v=L0iRO_fALZU" > /tmp/u.txt 2>/tmp/e.txt; echo "exit=$? lines=$(wc -l </tmp/u.txt)"; cut -c1-70 /tmp/u.txt; tail -2 /tmp/e.txt
+            timeout 120 yt-dlp $CA --extractor-args "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416" --js-runtimes "node:$(command -v node)" --remote-components ejs:github --socket-timeout 35 --no-playlist --no-warnings -f "bv*[height<=360]+ba/b[height<=360]/bv*+ba/best" -g "https://www.youtube.com/watch?v=L0iRO_fALZU" > /tmp/u.txt 2>/tmp/e.txt; echo "exit=$? lines=$(wc -l </tmp/u.txt)"; cut -c1-70 /tmp/u.txt; tail -2 /tmp/e.txt
+            if [ -s /tmp/u.txt ]; then cp /tmp/u.txt /tmp/good.txt; echo "GOOD=$c"; break; fi
           done
-      - name: Format 18 test
+      - name: FFmpeg 12s to file
         run: |
           set +e
-          timeout 90 yt-dlp --extractor-args "youtube:player-client=android_vr" --no-playlist --no-warnings -f "18/b[height<=360]" -g "https://www.youtube.com/watch?v=L0iRO_fALZU" > /tmp/u18.txt 2>/tmp/e.txt; echo "exit=$?"; cut -c1-70 /tmp/u18.txt; tail -2 /tmp/e.txt
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          V=$(sed -n 1p /tmp/good.txt); A=$(sed -n 2p /tmp/good.txt)
+          if [ -n "$A" ]; then IN="-re -i $V -re -i $A"; MAP="-map 0:v:0 -map 1:a:0"; else IN="-re -i $V"; MAP="-map 0:v:0 -map 0:a:0?"; fi
+          timeout 60 ffmpeg -hide_banner -loglevel info $IN $MAP -vf "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p" -c:v libx264 -preset superfast -b:v 550k -maxrate 550k -bufsize 1100k -g 48 -c:a aac -b:a 96k -ar 44100 -ac 2 -t 12 -f flv /tmp/test.flv 2>&1 | grep -E "frame=|error|Error" | tail -5
+          ls -l /tmp/test.flv
