@@ -33,6 +33,8 @@ on:
         options:
           - channel
           - group
+          - v2raynplus_channel
+          - v2raynplus_group
           - school
           - custom
         default: channel
@@ -99,6 +101,8 @@ jobs:
         env:
           CHANNEL_URL: ${{ secrets.CSTREAM_RTMPS_URL }}
           GROUP_URL: ${{ secrets.GSTREAM_RTMPS_URL || secrets.STREAM_RTMPS_URL }}
+          V2RAYNPLUS_CHANNEL_URL: ${{ secrets.V2RAYNPLUS_CHANNEL_RTMPS_URL }}
+          V2RAYNPLUS_GROUP_URL: ${{ secrets.V2RAYNPLUS_GROUP_RTMPS_URL }}
           SCHOOL_URL: ${{ secrets.SCHOOL_RTMPS_URL }}
           CUSTOM_URL: ${{ inputs.custom_rtmps_url }}
           TARGET: ${{ inputs.destination }}
@@ -107,6 +111,8 @@ jobs:
           case "$TARGET" in
             channel) STREAM_URL="$CHANNEL_URL" ;;
             group) STREAM_URL="$GROUP_URL" ;;
+            v2raynplus_channel) STREAM_URL="$V2RAYNPLUS_CHANNEL_URL" ;;
+            v2raynplus_group) STREAM_URL="$V2RAYNPLUS_GROUP_URL" ;;
             school) STREAM_URL="$SCHOOL_URL" ;;
             custom) STREAM_URL="$CUSTOM_URL" ;;
             *) STREAM_URL="$CHANNEL_URL" ;;
