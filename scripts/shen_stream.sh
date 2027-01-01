@@ -15,14 +15,15 @@ if [ -z "$SOURCE_URL" ] || [ -z "$RTMPS_URL" ]; then
 fi
 
 case "$QUALITY" in
-  360p) HEIGHT=360; VBITRATE=800k ;;
+  360p) HEIGHT=360; VBITRATE=550k; FPS=24 ;;
   720p) HEIGHT=720; VBITRATE=2500k ;;
   1080p) HEIGHT=1080; VBITRATE=4500k ;;
   *) HEIGHT=480; VBITRATE=1200k ;;
 esac
 
-VF="scale=-2:${HEIGHT}:flags=bilinear,fps=30,format=yuv420p"
-COMMON_OUT=(-c:v libx264 -preset veryfast -b:v "$VBITRATE" -maxrate "$VBITRATE" -bufsize 2400k -g 60 -c:a aac -b:a 128k -ar 44100 -ac 2 -f flv "$RTMPS_URL")
+FPS="${FPS:-30}"
+VF="scale=-2:${HEIGHT}:flags=bilinear,fps=${FPS},format=yuv420p"
+COMMON_OUT=(-c:v libx264 -preset superfast -b:v "$VBITRATE" -maxrate "$VBITRATE" -bufsize 1100k -g 48 -c:a aac -b:a 96k -ar 44100 -ac 2 -f flv "$RTMPS_URL")
 
 is_audio_url() {
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[?#].*$//')" in
