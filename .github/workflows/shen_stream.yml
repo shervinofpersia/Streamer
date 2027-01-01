@@ -105,9 +105,11 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           if [ "${{ inputs.source_type }}" = "youtube" ]; then
-            sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp
-            sudo chmod +x /usr/local/bin/yt-dlp
+            pip install -q -U yt-dlp bgutil-ytdlp-pot-provider
             yt-dlp --version
+            git clone --depth 1 -q https://github.com/Brainicism/bgutil-ytdlp-pot-provider /tmp/pot
+            (cd /tmp/pot/server && npm ci --silent && npx tsc && nohup node build/main.js > /tmp/pot.log 2>&1 &)
+            for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -m 2 http://127.0.0.1:4416/ping && break; sleep 2; done; echo
           fi
           ffmpeg -version | head -1
 
@@ -186,7 +188,7 @@ jobs:
           bash scripts/stream_youtube.sh "$PLAYLIST_URL" "$TG_STREAM_URL" "$MAX_VIDEOS" "$QUALITY"
 
       - name: Queue next YouTube cycle (nonstop)
-        if: ${{ !cancelled() && inputs.source_type == 'youtube' }}
+        if: ${{ success() && inputs.source_type == 'youtube' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
