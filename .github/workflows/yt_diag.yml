@@ -17,6 +17,7 @@ jobs:
           timeout 120 yt-dlp --js-runtimes "node:$(command -v node)" --flat-playlist --no-warnings --print id "https://youtube.com/playlist?list=PLeyf8tMF8-Ac" > /tmp/ids.txt 2>/tmp/e.txt; echo "exit=$? count=$(wc -l </tmp/ids.txt)"; head -3 /tmp/ids.txt; tail -3 /tmp/e.txt
       - name: Resolve clients
         run: |
+          set +e
           for c in default android_vr android ios mweb tv web_safari web_embedded; do
             echo "=== client=$c"
             CA=""; [ "$c" != default ] && CA="--extractor-args youtube:player-client=$c"
@@ -24,4 +25,5 @@ jobs:
           done
       - name: Format 18 test
         run: |
+          set +e
           timeout 90 yt-dlp --extractor-args "youtube:player-client=android_vr" --no-playlist --no-warnings -f "18/b[height<=360]" -g "https://www.youtube.com/watch?v=L0iRO_fALZU" > /tmp/u18.txt 2>/tmp/e.txt; echo "exit=$?"; cut -c1-70 /tmp/u18.txt; tail -2 /tmp/e.txt
