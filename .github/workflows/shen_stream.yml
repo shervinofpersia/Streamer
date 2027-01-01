@@ -1,0 +1,161 @@
+name: SHΞN Stream (IPTV / Media / Music / YouTube)
+
+# Unified streamer driven by @Shenzirobot stream wizard.
+# Destinations use repo secrets: CSTREAM_RTMPS_URL (channel),
+# GSTREAM_RTMPS_URL (group), SCHOOL_RTMPS_URL (school), or a custom RTMPS URL.
+
+concurrency:
+  group: telegram-stream-live
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_type:
+        description: "Source type"
+        required: true
+        type: choice
+        options:
+          - iptv
+          - media
+          - music
+          - youtube
+        default: iptv
+      source_url:
+        description: "IPTV HLS (.m3u8), direct media/music URL, or YouTube playlist/video URL (empty for repo music)"
+        required: false
+        type: string
+        default: ""
+      destination:
+        description: "Streaming destination"
+        required: true
+        type: choice
+        options:
+          - channel
+          - group
+          - school
+          - custom
+        default: channel
+      custom_rtmps_url:
+        description: "Custom RTMPS URL (if destination is custom)"
+        required: false
+        type: string
+        default: ""
+      quality:
+        description: "Video stream resolution"
+        required: true
+        type: choice
+        options:
+          - 480p
+          - 720p
+          - 1080p
+        default: 480p
+      max_videos:
+        description: "Maximum videos to queue from a YouTube playlist"
+        required: false
+        type: string
+        default: "20"
+      loop:
+        description: "Restart automatically when the source ends/drops"
+        required: false
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node.js 22 (for YouTube JS challenge solver)
+        if: inputs.source_type == 'youtube'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies (ffmpeg & yt-dlp)
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          if [ "${{ inputs.source_type }}" = "youtube" ]; then
+            sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp
+            sudo chmod +x /usr/local/bin/yt-dlp
+            yt-dlp --version
+          fi
+          ffmpeg -version | head -1
+
+      - name: Select RTMPS destination
+        id: destination
+        shell: bash
+        env:
+          CHANNEL_URL: ${{ secrets.CSTREAM_RTMPS_URL }}
+          GROUP_URL: ${{ secrets.GSTREAM_RTMPS_URL || secrets.STREAM_RTMPS_URL }}
+          SCHOOL_URL: ${{ secrets.SCHOOL_RTMPS_URL }}
+          CUSTOM_URL: ${{ inputs.custom_rtmps_url }}
+          TARGET: ${{ inputs.destination }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            channel) STREAM_URL="$CHANNEL_URL" ;;
+            group) STREAM_URL="$GROUP_URL" ;;
+            school) STREAM_URL="$SCHOOL_URL" ;;
+            custom) STREAM_URL="$CUSTOM_URL" ;;
+            *) STREAM_URL="$CHANNEL_URL" ;;
+          esac
+          if [ -z "$STREAM_URL" ]; then
+            echo "::error::Missing RTMPS destination secret for target: $TARGET"
+            exit 1
+          fi
+          echo "::add-mask::$STREAM_URL"
+          echo "stream_url=$STREAM_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Stream IPTV / media / music link
+        if: inputs.source_type == 'iptv' || inputs.source_type == 'media'
+        env:
+          TG_STREAM_URL: ${{ steps.destination.outputs.stream_url }}
+          SOURCE_TYPE: ${{ inputs.source_type }}
+          SOURCE_URL: ${{ inputs.source_url }}
+          QUALITY: ${{ inputs.quality }}
+          LOOP: ${{ inputs.loop }}
+        shell: bash
+        run: |
+          chmod +x scripts/shen_stream.sh
+          bash scripts/shen_stream.sh "$SOURCE_TYPE" "$SOURCE_URL" "$TG_STREAM_URL" "$QUALITY" "$LOOP"
+
+      - name: Stream repo music archive
+        if: inputs.source_type == 'music'
+        env:
+          TG_STREAM_URL: ${{ steps.destination.outputs.stream_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p music
+          if ! compgen -G 'music/*.mp3' > /dev/null; then
+            echo "::error::No MP3 audio files were found in music/."
+            exit 1
+          fi
+          python3 -u scripts/live_mp3_streamer.py music "$TG_STREAM_URL"
+
+      - name: Stream YouTube playlist/video
+        if: inputs.source_type == 'youtube'
+        env:
+          TG_STREAM_URL: ${{ steps.destination.outputs.stream_url }}
+          PLAYLIST_URL: ${{ inputs.source_url }}
+          QUALITY: ${{ inputs.quality }}
+          MAX_VIDEOS: ${{ inputs.max_videos }}
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          YOUTUBE_OAUTH_TOKEN: ${{ secrets.YOUTUBE_OAUTH_TOKEN }}
+        shell: bash
+        run: |
+          chmod +x scripts/stream_youtube.sh
+          bash scripts/stream_youtube.sh "$PLAYLIST_URL" "$TG_STREAM_URL" "$MAX_VIDEOS" "$QUALITY"
