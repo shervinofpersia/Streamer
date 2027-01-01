@@ -1,0 +1,56 @@
+name: SHΞN Stream Keeper (PMC Music 24/7)
+
+# Keeps PMC Music IPTV streaming permanently on @v2rayNplus channel + group.
+# Checks every 30 minutes; if a destination has no active SHEN Stream run,
+# it dispatches a new one (360p, 4h on / 30m rest cycle inside the run).
+# To stop permanently: disable this workflow in the Actions tab, then
+# cancel the two active SHEN Stream runs.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: shen-stream-keeper
+  cancel-in-progress: false
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Ensure PMC streams are running
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PMC_URL="https://pmcrohls.wns.live/hls/stream.m3u8"
+          active=$(gh api "repos/${REPO}/actions/workflows/shen_stream.yml/runs?per_page=20" \
+            --jq '[.workflow_runs[] | select(.status=="in_progress" or .status=="queued" or .status=="waiting") | .name] | join("\n")')
+          echo "Active SHEN Stream runs:"
+          echo "${active:-none}"
+          for dest in v2raynplus_channel v2raynplus_group; do
+            if printf '%s\n' "$active" | grep -q "SHEN Stream ${dest} "; then
+              echo "${dest}: already streaming"
+            else
+              echo "${dest}: dispatching PMC Music stream"
+              gh api -X POST "repos/${REPO}/actions/workflows/shen_stream.yml/dispatches" \
+                -f ref=main \
+                -f "inputs[source_type]=iptv" \
+                -f "inputs[source_url]=${PMC_URL}" \
+                -f "inputs[destination]=${dest}" \
+                -f "inputs[custom_rtmps_url]=" \
+                -f "inputs[quality]=360p" \
+                -f "inputs[max_videos]=20" \
+                -f "inputs[loop]=true" \
+                -f "inputs[cycle_on_minutes]=240" \
+                -f "inputs[cycle_off_minutes]=30"
+            fi
+          done
