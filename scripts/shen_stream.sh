@@ -41,8 +41,16 @@ stream_once() {
       ffmpeg -hide_banner -loglevel warning -re -f lavfi -i "color=c=black:s=854x480:r=30" -re -i "$SOURCE_URL" \
         -map 0:v -map 1:a -vf "$VF" -shortest "${COMMON_OUT[@]}"
     fi
+  elif [ "$SOURCE_TYPE" = "iptv" ] || printf '%s' "$SOURCE_URL" | grep -qi '\.m3u8'; then
+    # Live IPTV/HLS: source is already realtime (no -re). HLS timestamps can
+    # start at a huge offset, which stalls RTMP pacing, so restamp by wallclock.
+    ffmpeg -hide_banner -loglevel warning \
+      -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 \
+      -fflags +genpts -use_wallclock_as_timestamps 1 \
+      -i "$SOURCE_URL" \
+      -map 0:v:0 -map 0:a:0? -vf "$VF" "${COMMON_OUT[@]}"
   else
-    # IPTV/HLS and direct video: reconnect on transient network drops.
+    # Direct video file: pace at native rate, reconnect on network drops.
     ffmpeg -hide_banner -loglevel warning \
       -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 \
       -re -i "$SOURCE_URL" \
@@ -55,6 +63,7 @@ CYCLE_OFF_MINUTES="${CYCLE_OFF_MINUTES:-30}"
 echo "SHEN streamer: type=$SOURCE_TYPE quality=$QUALITY loop=$LOOP cycle_on=${CYCLE_ON_MINUTES}m cycle_off=${CYCLE_OFF_MINUTES}m"
 while true; do
   if [ "$CYCLE_ON_MINUTES" -gt 0 ] 2>/dev/null; then
+    CYCLE_START=$(date +%s)
     stream_once &
     STREAM_PID=$!
     (
@@ -72,8 +81,14 @@ while true; do
     if [ "$LOOP" != "true" ]; then
       exit "$code"
     fi
-    echo "Resting ${CYCLE_OFF_MINUTES}m before next cycle..."
-    sleep "$((CYCLE_OFF_MINUTES * 60))"
+    ELAPSED=$(( $(date +%s) - CYCLE_START ))
+    if [ "$ELAPSED" -lt $((CYCLE_ON_MINUTES * 60 - 60)) ]; then
+      echo "Stream ended early after ${ELAPSED}s; retrying in 10s instead of resting..."
+      sleep 10
+    else
+      echo "Resting ${CYCLE_OFF_MINUTES}m before next cycle..."
+      sleep "$((CYCLE_OFF_MINUTES * 60))"
+    fi
   else
     stream_once
     code=$?
