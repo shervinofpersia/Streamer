@@ -15,6 +15,7 @@ if [ -z "$SOURCE_URL" ] || [ -z "$RTMPS_URL" ]; then
 fi
 
 case "$QUALITY" in
+  360p) HEIGHT=360; VBITRATE=800k ;;
   720p) HEIGHT=720; VBITRATE=2500k ;;
   1080p) HEIGHT=1080; VBITRATE=4500k ;;
   *) HEIGHT=480; VBITRATE=1200k ;;
@@ -49,14 +50,38 @@ stream_once() {
   fi
 }
 
-echo "SHEN streamer: type=$SOURCE_TYPE quality=$QUALITY loop=$LOOP"
+CYCLE_ON_MINUTES="${CYCLE_ON_MINUTES:-0}"
+CYCLE_OFF_MINUTES="${CYCLE_OFF_MINUTES:-30}"
+echo "SHEN streamer: type=$SOURCE_TYPE quality=$QUALITY loop=$LOOP cycle_on=${CYCLE_ON_MINUTES}m cycle_off=${CYCLE_OFF_MINUTES}m"
 while true; do
-  stream_once
-  code=$?
-  echo "ffmpeg exited with code $code"
-  if [ "$LOOP" != "true" ]; then
-    exit "$code"
+  if [ "$CYCLE_ON_MINUTES" -gt 0 ] 2>/dev/null; then
+    stream_once &
+    STREAM_PID=$!
+    (
+      sleep "$((CYCLE_ON_MINUTES * 60))"
+      echo "Cycle of ${CYCLE_ON_MINUTES}m finished; stopping ffmpeg for ${CYCLE_OFF_MINUTES}m rest..."
+      pkill -INT -x ffmpeg 2>/dev/null || true
+      sleep 15
+      pkill -KILL -x ffmpeg 2>/dev/null || true
+    ) &
+    TIMER_PID=$!
+    wait "$STREAM_PID"
+    code=$?
+    kill "$TIMER_PID" 2>/dev/null || true
+    echo "ffmpeg exited with code $code"
+    if [ "$LOOP" != "true" ]; then
+      exit "$code"
+    fi
+    echo "Resting ${CYCLE_OFF_MINUTES}m before next cycle..."
+    sleep "$((CYCLE_OFF_MINUTES * 60))"
+  else
+    stream_once
+    code=$?
+    echo "ffmpeg exited with code $code"
+    if [ "$LOOP" != "true" ]; then
+      exit "$code"
+    fi
+    echo "Restarting stream in 5s (loop mode)..."
+    sleep 5
   fi
-  echo "Restarting stream in 5s (loop mode)..."
-  sleep 5
 done
