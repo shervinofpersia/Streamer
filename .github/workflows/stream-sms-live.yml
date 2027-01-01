@@ -107,13 +107,13 @@ jobs:
             --url "${SOURCE_URL:-https://smstome.com/country/finland,https://smstome.com/country/netherlands,https://smstome.com/country/sweden,https://smstome.com/country/slovenia}"
 
       - name: Rest for thirty minutes
-        if: success()
+        if: ${{ !cancelled() }}
         run: |
           echo "Four-hour stream finished. Resting for 30 minutes."
           sleep 1800
 
       - name: Queue the next cycle
-        if: success()
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
