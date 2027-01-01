@@ -102,14 +102,26 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies (ffmpeg & yt-dlp)
+        env:
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           if [ "${{ inputs.source_type }}" = "youtube" ]; then
-            pip install -q -U yt-dlp bgutil-ytdlp-pot-provider
+            # Official yt-dlp binary (not pip) + Node 22 JS runtime.
+            sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp
+            sudo chmod a+rx /usr/local/bin/yt-dlp
             yt-dlp --version
-            git clone --depth 1 -q https://github.com/Brainicism/bgutil-ytdlp-pot-provider /tmp/pot
-            (cd /tmp/pot/server && npm ci --silent && npx tsc && nohup node build/main.js > /tmp/pot.log 2>&1 &)
-            for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -m 2 http://127.0.0.1:4416/ping && break; sleep 2; done; echo
+            node --version
+            if [ -n "$YOUTUBE_COOKIES" ]; then
+              # Valid cookies: bgutil PO-token provider OFF (it interferes
+              # with cookie auth and causes 'format not available').
+              echo "YOUTUBE_COOKIES present: bgutil PO-token provider disabled."
+            else
+              pip install -q -U bgutil-ytdlp-pot-provider
+              git clone --depth 1 -q https://github.com/Brainicism/bgutil-ytdlp-pot-provider /tmp/pot
+              (cd /tmp/pot/server && npm ci --silent && npx tsc && nohup node build/main.js > /tmp/pot.log 2>&1 &)
+              for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -m 2 http://127.0.0.1:4416/ping && break; sleep 2; done; echo
+            fi
           fi
           ffmpeg -version | head -1
 
