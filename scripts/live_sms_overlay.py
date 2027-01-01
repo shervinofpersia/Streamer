@@ -567,7 +567,7 @@ def run_stream(rtmp_url, audio_dir, duration, urls):
     )
 
     track = choose_audio(audio_dir)
-    print(f"[SMS Overlay] Starting 1080p HD stream; audio={'on' if track else 'off'}.", flush=True)
+    print(f"[SMS Overlay] Starting 720p stream; audio={'on' if track else 'off'}.", flush=True)
 
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", "1", "-i", "pipe:0"]
@@ -576,19 +576,19 @@ def run_stream(rtmp_url, audio_dir, duration, urls):
     else:
         cmd += ["-map", "0:v:0", "-an"]
     cmd += [
-        "-vf", "fps=10,format=yuv420p",
+        "-vf", "fps=5,scale=1280:720,format=yuv420p",
         "-c:v", "libx264",
-        "-preset", "veryfast",
+        "-preset", "superfast",
         "-tune", "stillimage",
         "-profile:v", "high",
         "-level", "4.1",
         "-bf", "0",
-        "-r", "10",
-        "-g", "20",
-        "-keyint_min", "20",
-        "-crf", "18",
-        "-maxrate", "4500k",
-        "-bufsize", "9000k",
+        "-r", "5",
+        "-g", "10",
+        "-keyint_min", "10",
+        "-crf", "23",
+        "-maxrate", "1500k",
+        "-bufsize", "3000k",
     ]
     if track:
         cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
@@ -596,6 +596,7 @@ def run_stream(rtmp_url, audio_dir, duration, urls):
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     start = time.monotonic()
+    restart_count = 0
     next_refresh = start + (POLL_SECONDS if ok_count == SLOTS else RETRY_SECONDS)
     last_image = render(cards, tehran_now_str())
     last_clock_sec = ""
@@ -618,10 +619,23 @@ def run_stream(rtmp_url, audio_dir, duration, urls):
                 last_image = render(cards, clock_str)
                 last_clock_sec = clock_str
             try:
+                if proc.poll() is not None:
+                    raise BrokenPipeError(f"FFmpeg exited with code {proc.returncode}")
                 proc.stdin.write(last_image.tobytes())
                 proc.stdin.flush()
-            except BrokenPipeError:
-                raise RuntimeError("FFmpeg stopped accepting video frames")
+            except (BrokenPipeError, OSError) as exc:
+                restart_count += 1
+                print(f"[SMS Overlay] FFmpeg dropped ({exc}); restarting #{restart_count} in 5s...", flush=True)
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=10)
+                except Exception:
+                    pass
+                time.sleep(5)
+                if time.monotonic() - start < duration:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+                    print("[SMS Overlay] FFmpeg restarted.", flush=True)
             time.sleep(1)
         print("[SMS Overlay] Streaming window completed.", flush=True)
     finally:
