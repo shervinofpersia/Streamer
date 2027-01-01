@@ -1,227 +1,137 @@
 #!/usr/bin/env bash
-set -e
+# SHΞN YouTube playlist/video -> Telegram RTMPS, nonstop loop.
+# Usage: stream_youtube.sh <playlist_or_video_url> <rtmps_url> <max_videos> <quality>
+set -u
 
-PLAYLIST_URL="${1:-https://www.youtube.com/watch?v=GHT2dpciTzg}"
-TG_STREAM_URL="${2:-$TG_STREAM_URL}"
-MAX_VIDEOS="${3:-1}"
-QUALITY="${4:-480p}"
+PLAYLIST_URL="${1:-}"
+TG_STREAM_URL="${2:-${TG_STREAM_URL:-}}"
+MAX_VIDEOS="${3:-500}"
+QUALITY="${4:-360p}"
+STREAM_MINUTES="${STREAM_MINUTES:-330}"
+DEADLINE=$(( $(date +%s) + STREAM_MINUTES * 60 ))
 
-if [ -z "$TG_STREAM_URL" ]; then
-  echo "Error: TG_STREAM_URL is not set"
+if [ -z "$PLAYLIST_URL" ] || [ -z "$TG_STREAM_URL" ]; then
+  echo "::error::playlist URL and RTMPS destination are required"
   exit 1
 fi
 
-echo "========================================="
-echo "YouTube Playlist to Telegram Streamer"
-echo "Source: $PLAYLIST_URL"
-echo "Max videos: $MAX_VIDEOS"
-echo "Quality: $QUALITY"
-echo "Audio language: English (en)"
-echo "========================================="
-
-# Setup cookies if provided in environment
-COOKIE_ARGS=()
-PLAYER_ARGS=()
-if [ -n "$YOUTUBE_COOKIES" ]; then
-  echo "Found YOUTUBE_COOKIES secret, configuring authentication..."
-  if echo "$YOUTUBE_COOKIES" | grep -q "Netscape HTTP Cookie File"; then
-    printf "%s\n" "$YOUTUBE_COOKIES" | tr -d '\r' > /tmp/youtube_cookies.txt
-  else
-    (echo "$YOUTUBE_COOKIES" | base64 -d 2>/dev/null || printf "%s\n" "$YOUTUBE_COOKIES") | tr -d '\r' > /tmp/youtube_cookies.txt
-  fi
-  if [ -s /tmp/youtube_cookies.txt ]; then
-    COOKIE_ARGS=("--cookies" "/tmp/youtube_cookies.txt")
-    echo "Cookies configured for yt-dlp authentication ($(wc -l < /tmp/youtube_cookies.txt) lines)."
-  fi
-elif [ -f "cookies.txt" ]; then
-  COOKIE_ARGS=("--cookies" "cookies.txt")
-  echo "Found local cookies.txt file."
-else
-  PLAYER_ARGS=(--extractor-args "youtube:player-client=mweb,tv,web_safari")
-  echo "No cookies provided; using anonymous PO-token client mode."
-fi
-
+case "$QUALITY" in
+  360p)  SCALE="640:360";   MAX_H=360;  VBITRATE=550k;  FPS=24 ;;
+  480p)  SCALE="854:480";   MAX_H=480;  VBITRATE=900k;  FPS=25 ;;
+  1080p) SCALE="1920:1080"; MAX_H=1080; VBITRATE=2200k; FPS=25 ;;
+  *)     SCALE="1280:720";  MAX_H=720;  VBITRATE=1500k; FPS=25 ;;
+esac
+FORMAT="bv*[height<=${MAX_H}]+ba/b[height<=${MAX_H}]/bv*+ba/best"
 NODE_BIN="$(command -v node || echo node)"
 
-# Determine resolution parameters
-if [ "$QUALITY" = "1080p" ]; then
-  SCALE="1920:1080"
-  VBITRATE="2200k"
-  MAXRATE="2600k"
-  BUFSIZE="4500k"
-  MAX_H="1080"
-elif [ "$QUALITY" = "480p" ]; then
-  SCALE="854:480"
-  VBITRATE="900k"
-  MAXRATE="1100k"
-  BUFSIZE="1800k"
-  MAX_H="480"
-else
-  SCALE="1280:720"
-  VBITRATE="1500k"
-  MAXRATE="1800k"
-  BUFSIZE="3000k"
-  MAX_H="720"
+echo "SHEN YouTube streamer: source=$PLAYLIST_URL quality=$QUALITY max=$MAX_VIDEOS window=${STREAM_MINUTES}m"
+
+COOKIE_ARGS=()
+if [ -n "${YOUTUBE_COOKIES:-}" ]; then
+  if printf '%s' "$YOUTUBE_COOKIES" | grep -q "Netscape HTTP Cookie File"; then
+    printf '%s\n' "$YOUTUBE_COOKIES" | tr -d '\r' > /tmp/youtube_cookies.txt
+  else
+    (printf '%s' "$YOUTUBE_COOKIES" | base64 -d 2>/dev/null || printf '%s\n' "$YOUTUBE_COOKIES") | tr -d '\r' > /tmp/youtube_cookies.txt
+  fi
+  [ -s /tmp/youtube_cookies.txt ] && COOKIE_ARGS=(--cookies /tmp/youtube_cookies.txt)
+  echo "Cookies configured ($(wc -l < /tmp/youtube_cookies.txt) lines)."
 fi
 
-cleanup() {
-  echo "Signal received, stopping stream..."
-  pkill -TERM -x ffmpeg 2>/dev/null || true
-  rm -f /tmp/youtube_cookies.txt current_clip.*
-  exit 0
-}
+cleanup() { pkill -TERM -x ffmpeg 2>/dev/null || true; rm -f /tmp/youtube_cookies.txt; exit 0; }
 trap cleanup INT TERM
 
-while true; do
-  echo "Fetching video list from source..."
-  VIDEO_IDS=()
-
-  # Check if URL has a playlist ID and official YouTube Data API v3 key is provided
-  PLAYLIST_ID=$(echo "$PLAYLIST_URL" | grep -oE "list=([a-zA-Z0-9_-]+)" | cut -d= -f2 || true)
-  if [ -n "$PLAYLIST_ID" ] && [ -n "$YOUTUBE_API_KEY" ]; then
-    echo "Using official YouTube Data API v3 key for playlist extraction..."
-    NODE_VIDS=$(node -e '
-      async function fetchVideos() {
-        try {
-          const key = process.env.YOUTUBE_API_KEY;
-          const oauthToken = process.env.YOUTUBE_OAUTH_TOKEN;
-          const pid = process.argv[1];
-          const requested = Math.max(1, parseInt(process.argv[2] || "25", 10) || 25);
-          const max = Math.min(requested, 500);
-          let pageToken = "";
-          let collected = 0;
-          const headers = {};
-          if (oauthToken) {
-            headers["Authorization"] = `Bearer ${oauthToken}`;
-          }
-          do {
-            const params = new URLSearchParams({
-              part: "snippet", maxResults: String(Math.min(50, max - collected)),
-              playlistId: pid
-            });
-            if (key && !oauthToken) params.set("key", key);
-            if (pageToken) params.set("pageToken", pageToken);
-            const res = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?${params}`, { headers });
-            const data = await res.json();
-            if (!res.ok) {
-              console.error("YouTube API error:", data.error?.message || res.status);
-              break;
-            }
-            for (const it of (data.items || [])) {
-              const vid = it.snippet?.resourceId?.videoId;
-              if (vid) { console.log(vid); collected++; }
-              if (collected >= max) break;
-            }
-            pageToken = data.nextPageToken || "";
-          } while (pageToken && collected < max);
-        } catch (e) {
-          console.error(e.message);
-        }
-      }
-      fetchVideos();
-    ' "$PLAYLIST_ID" "$MAX_VIDEOS" 2>/dev/null || true)
-
-    while IFS= read -r line; do
-      if [ -n "$line" ]; then
-        VIDEO_IDS+=("$line")
-      fi
-    done <<< "$NODE_VIDS"
-  fi
-
-  # Extract single video ID directly if URL is a watch/youtu.be/shorts/live link without list=
-  if [ ${#VIDEO_IDS[@]} -eq 0 ]; then
-    DIRECT_ID=$(node -e '
-      const u = (process.argv[1] || "").trim();
-      const m = u.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|(?:embed|v|shorts|live)\/))([a-zA-Z0-9_-]{11})/) || u.match(/^([a-zA-Z0-9_-]{11})$/);
-      if (m) console.log(m[1]);
-    ' "$PLAYLIST_URL" 2>/dev/null || true)
-    if [ -n "$DIRECT_ID" ] && [ -z "$PLAYLIST_ID" ]; then
-      VIDEO_IDS=("$DIRECT_ID")
-      echo "Extracted single video ID: $DIRECT_ID"
-    fi
-  fi
-
-  # Fallback to yt-dlp flat-playlist
-  if [ ${#VIDEO_IDS[@]} -eq 0 ]; then
-    while IFS= read -r line; do
-      if [ -n "$line" ]; then
-        VIDEO_IDS+=("$line")
-      fi
-    done < <(yt-dlp "${COOKIE_ARGS[@]}" "${PLAYER_ARGS[@]}" --js-runtimes "node:${NODE_BIN}" --flat-playlist --print id "$PLAYLIST_URL" | head -n "$MAX_VIDEOS" || true)
-  fi
-
-  if [ ${#VIDEO_IDS[@]} -eq 0 ]; then
-    echo "No videos found for source: $PLAYLIST_URL. Retrying in 10s..."
-    sleep 10
-    continue
-  fi
-
-  echo "Found ${#VIDEO_IDS[@]} video(s) to stream."
-
-  for idx in "${!VIDEO_IDS[@]}"; do
-    vid="${VIDEO_IDS[$idx]}"
-    echo "-----------------------------------------"
-    echo "[$((idx+1))/${#VIDEO_IDS[@]}] Processing video: https://www.youtube.com/watch?v=$vid"
-
-    rm -f current_clip.*
-
-    echo "Downloading video clip with English audio track only..."
-    DOWNLOAD_SUCCESS=false
-
-    # Try 1: clean cookie + Node JS runtime (matches verified working configuration)
-    if yt-dlp "${COOKIE_ARGS[@]}" "${PLAYER_ARGS[@]}" \
-      --js-runtimes "node:${NODE_BIN}" \
-      --socket-timeout 35 \
-      --merge-output-format mp4 \
-      -f "bestvideo[height<=$MAX_H]+bestaudio[language^=en]/best[height<=$MAX_H][language^=en]" \
-      --no-playlist \
-      -o "current_clip.%(ext)s" "https://www.youtube.com/watch?v=$vid"; then
-      DOWNLOAD_SUCCESS=true
-    fi
-
-    # Try 2: remote ejs + generic fallback formats
-    if [ "$DOWNLOAD_SUCCESS" = false ]; then
-      echo "Standard download challenged; retrying with remote ejs (English audio required)..."
-      if yt-dlp "${COOKIE_ARGS[@]}" "${PLAYER_ARGS[@]}" \
-        --js-runtimes "node:${NODE_BIN}" \
-        --remote-components ejs:github \
-        --socket-timeout 35 \
-        --merge-output-format mp4 \
-        -f "bestvideo[height<=$MAX_H]+bestaudio[language^=en]/best[height<=$MAX_H][language^=en]" \
-        --no-playlist \
-        -o "current_clip.%(ext)s" "https://www.youtube.com/watch?v=$vid"; then
-        DOWNLOAD_SUCCESS=true
-      fi
-    fi
-
-    if [ "$DOWNLOAD_SUCCESS" = false ]; then
-      echo "No downloadable English audio track found for $vid; refusing Hindi/other-language fallback and skipping..."
-      sleep 5
-      continue
-    fi
-
-    CLIP_FILE=$(ls current_clip.* 2>/dev/null | head -n 1 || true)
-    if [ -z "$CLIP_FILE" ] || [ ! -f "$CLIP_FILE" ]; then
-      echo "Clip file not found after download, skipping..."
-      continue
-    fi
-
-    ls -lh "$CLIP_FILE"
-    echo "Streaming actual video ($CLIP_FILE) to Telegram Live with 25fps..."
-    FFMPEG_EXIT=0
-    ffmpeg -hide_banner -loglevel warning -stats \
-      -re -i "$CLIP_FILE" \
-      -vf "scale=${SCALE}:force_original_aspect_ratio=decrease,pad=${SCALE}:(ow-iw)/2:(oh-ih)/2,setsar=1" \
-      -c:v libx264 -preset veryfast -pix_fmt yuv420p -r 25 -g 50 -keyint_min 50 \
-      -b:v "$VBITRATE" -maxrate "$MAXRATE" -bufsize "$BUFSIZE" \
-      -c:a aac -b:a 128k -ar 44100 -ac 2 \
-      -f flv "$TG_STREAM_URL" || FFMPEG_EXIT=$?
-
-    rm -f current_clip.*
-    echo "Finished streaming $vid (ffmpeg exit code: $FFMPEG_EXIT)."
-    sleep 1
+# Resolve direct stream URLs for one video; prints 1 or 2 lines (video[, audio]).
+resolve_urls() {
+  local vid="$1" out client
+  for client in "default" "android_vr" "mweb,tv,web_safari"; do
+    CLIENT_ARGS=()
+    [ "$client" != "default" ] && CLIENT_ARGS=(--extractor-args "youtube:player-client=${client}")
+    out=$(yt-dlp "${COOKIE_ARGS[@]}" "${CLIENT_ARGS[@]}" \
+      --js-runtimes "node:${NODE_BIN}" --remote-components ejs:github \
+      --socket-timeout 35 --no-playlist --no-warnings \
+      -f "$FORMAT" -g "https://www.youtube.com/watch?v=${vid}" 2>/tmp/ytdlp.err) && [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+    echo "  resolve failed (clients=$client): $(tail -1 /tmp/ytdlp.err 2>/dev/null)" >&2
+    sleep 3
   done
+  return 1
+}
 
-  echo "Playlist round completed. Looping playlist from beginning..."
+fetch_ids() {
+  local attempt
+  for attempt in 1 2 3; do
+    yt-dlp "${COOKIE_ARGS[@]}" \
+      --js-runtimes "node:${NODE_BIN}" \
+      --flat-playlist --no-warnings --print id "$PLAYLIST_URL" 2>/tmp/ytdlp.err | head -n "$MAX_VIDEOS"
+    [ "${PIPESTATUS[0]}" -eq 0 ] && return 0
+    echo "Playlist fetch attempt $attempt failed: $(tail -1 /tmp/ytdlp.err)" >&2
+    sleep 10
+  done
+  return 1
+}
+
+stream_item() {
+  local vid="$1" urls vurl aurl remaining
+  urls=$(resolve_urls "$vid") || return 1
+  vurl=$(printf '%s\n' "$urls" | sed -n '1p')
+  aurl=$(printf '%s\n' "$urls" | sed -n '2p')
+  remaining=$(( DEADLINE - $(date +%s) ))
+  [ "$remaining" -le 20 ] && return 2
+  echo "Streaming $vid (window left ${remaining}s)..."
+  if [ -n "$aurl" ]; then
+    timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel warning \
+      -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$vurl" \
+      -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$aurl" \
+      -map 0:v:0 -map 1:a:0 \
+      -vf "scale=${SCALE}:force_original_aspect_ratio=decrease,pad=${SCALE}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS},format=yuv420p" \
+      -c:v libx264 -preset superfast -b:v "$VBITRATE" -maxrate "$VBITRATE" -bufsize 1100k -g 48 \
+      -c:a aac -b:a 96k -ar 44100 -ac 2 -max_muxing_queue_size 4096 \
+      -f flv "$TG_STREAM_URL"
+  else
+    timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel warning \
+      -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$vurl" \
+      -map 0:v:0 -map 0:a:0? \
+      -vf "scale=${SCALE}:force_original_aspect_ratio=decrease,pad=${SCALE}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS},format=yuv420p" \
+      -c:v libx264 -preset superfast -b:v "$VBITRATE" -maxrate "$VBITRATE" -bufsize 1100k -g 48 \
+      -c:a aac -b:a 96k -ar 44100 -ac 2 -max_muxing_queue_size 4096 \
+      -f flv "$TG_STREAM_URL"
+  fi
+}
+
+ROUND=0
+while true; do
+  ROUND=$((ROUND + 1))
+  echo "Fetching playlist (round $ROUND)..."
+  mapfile -t VIDEO_IDS < <(fetch_ids)
+  if [ "${#VIDEO_IDS[@]}" -eq 0 ]; then
+    echo "::error::No videos extracted from $PLAYLIST_URL"
+    exit 1
+  fi
+  echo "Found ${#VIDEO_IDS[@]} video(s)."
+  STREAMED=0
+  for idx in "${!VIDEO_IDS[@]}"; do
+    [ "$(date +%s)" -ge $((DEADLINE - 20)) ] && break
+    vid="${VIDEO_IDS[$idx]}"
+    [ -z "$vid" ] && continue
+    echo "[$((idx+1))/${#VIDEO_IDS[@]}] https://www.youtube.com/watch?v=$vid"
+    stream_item "$vid"
+    code=$?
+    if [ "$code" -eq 2 ]; then break; fi
+    if [ "$code" -eq 0 ] || [ "$code" -eq 124 ]; then
+      STREAMED=$((STREAMED + 1))
+    else
+      echo "Item $vid failed/skipped (code $code); advancing..."
+      sleep 2
+    fi
+  done
+  echo "Round $ROUND done: streamed=$STREAMED/${#VIDEO_IDS[@]}"
+  if [ "$(date +%s)" -ge $((DEADLINE - 20)) ]; then
+    echo "Stream window finished; next cycle will be queued by the workflow."
+    exit 0
+  fi
+  if [ "$STREAMED" -eq 0 ]; then
+    echo "::error::No item could be streamed this round (YouTube extraction blocked?)"
+    exit 1
+  fi
+  echo "Looping playlist from beginning..."
   sleep 2
 done
