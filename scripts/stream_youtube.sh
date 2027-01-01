@@ -77,31 +77,42 @@ fetch_ids() {
 }
 
 stream_item() {
-  local vid="$1" urls vurl aurl remaining
-  urls=$(resolve_urls "$vid") || return 1
-  vurl=$(printf '%s\n' "$urls" | sed -n '1p')
-  aurl=$(printf '%s\n' "$urls" | sed -n '2p')
+  local vid="$1" remaining file client ok=0
   remaining=$(( DEADLINE - $(date +%s) ))
   [ "$remaining" -le 20 ] && return 2
-  echo "Streaming $vid (window left ${remaining}s)..."
-  if [ -n "$aurl" ]; then
-    timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel info -stats_period 30 \
-      -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$vurl" \
-      -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$aurl" \
-      -map 0:v:0 -map 1:a:0 \
-      -vf "scale=${SCALE}:force_original_aspect_ratio=decrease,pad=${SCALE}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS},format=yuv420p" \
-      -c:v libx264 -preset superfast -b:v "$VBITRATE" -maxrate "$VBITRATE" -bufsize 1100k -g 48 \
-      -c:a aac -b:a 96k -ar 44100 -ac 2 -max_muxing_queue_size 4096 \
-      -f flv "$TG_STREAM_URL"
-  else
-    timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel info -stats_period 30 \
-      -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 -re -i "$vurl" \
-      -map 0:v:0 -map 0:a:0? \
-      -vf "scale=${SCALE}:force_original_aspect_ratio=decrease,pad=${SCALE}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS},format=yuv420p" \
-      -c:v libx264 -preset superfast -b:v "$VBITRATE" -maxrate "$VBITRATE" -bufsize 1100k -g 48 \
-      -c:a aac -b:a 96k -ar 44100 -ac 2 -max_muxing_queue_size 4096 \
-      -f flv "$TG_STREAM_URL"
-  fi
+  rm -f /tmp/shen_item.*
+  # Download first with yt-dlp (sends cookies/headers googlevideo requires);
+  # direct ffmpeg on googlevideo URLs gets HTTP 403.
+  for client in "default" "android_vr" "mweb,tv,web_safari"; do
+    CLIENT_ARGS=()
+    [ "$client" != "default" ] && CLIENT_ARGS=(--extractor-args "youtube:player-client=${client}")
+    if yt-dlp "${COOKIE_ARGS[@]}" "${CLIENT_ARGS[@]}" "${POT_ARGS[@]}" \
+        --js-runtimes "node:${NODE_BIN}" --remote-components ejs:github \
+        --socket-timeout 35 --no-playlist --no-warnings --no-progress \
+        -f "$FORMAT" --merge-output-format mp4 \
+        -o "/tmp/shen_item.%(ext)s" "https://www.youtube.com/watch?v=${vid}" 2>/tmp/ytdlp.err; then
+      ok=1; break
+    fi
+    echo "  download failed (clients=$client): $(tail -1 /tmp/ytdlp.err 2>/dev/null)" >&2
+    grep -qi "Sign in to confirm" /tmp/ytdlp.err 2>/dev/null && BOTCHECK=1
+    sleep 3
+  done
+  [ "$ok" -eq 1 ] || return 1
+  file=$(ls /tmp/shen_item.* 2>/dev/null | head -1)
+  [ -n "$file" ] && [ -s "$file" ] || return 1
+  remaining=$(( DEADLINE - $(date +%s) ))
+  [ "$remaining" -le 20 ] && { rm -f /tmp/shen_item.*; return 2; }
+  echo "Streaming $vid from downloaded file (window left ${remaining}s)..."
+  timeout --signal=INT --kill-after=15s "${remaining}s" ffmpeg -hide_banner -loglevel info -stats_period 30 \
+    -re -i "$file" \
+    -map 0:v:0 -map 0:a:0? \
+    -vf "scale=${SCALE}:force_original_aspect_ratio=decrease,pad=${SCALE}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS},format=yuv420p" \
+    -c:v libx264 -preset superfast -b:v "$VBITRATE" -maxrate "$VBITRATE" -bufsize 1100k -g 48 \
+    -c:a aac -b:a 96k -ar 44100 -ac 2 -max_muxing_queue_size 4096 \
+    -f flv "$TG_STREAM_URL"
+  local code=$?
+  rm -f /tmp/shen_item.*
+  return $code
 }
 
 ROUND=0
